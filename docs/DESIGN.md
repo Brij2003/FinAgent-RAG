@@ -1,11 +1,9 @@
 # Design (1 page)
 
 ## Chunking Strategy
-- Priority capture of SEC Items 1A (Risk Factors), 7 (MD&A), 8 (Financials) using regex over extracted text, then large character chunks: 12k chars with 1k overlap to preserve continuity for numerics and cross-sentential references.
-- General coverage with LangChain-aware splitting:
-  - HTML: promote Item/Part markers to headers, split by HTML headers, then token-based 3k token chunks (+300 overlap), fallback to char-based.
-  - PDF: page-wise loading via PyPDF with token-based splitting, fallback to pdfplumber + token/char splitter.
-- Rationale: Hybrid structure-aware + token-aware ensures section fidelity for financial tables and narrative analysis while keeping retrieval recall high.
+- Chunks of about 900 characters, broken at line ends and never across an SEC Item heading, with two lines of overlap.
+- Why so small: MiniLM reads only the first 256 tokens of a text. The earlier 12k-character and 3k-token chunks left most of each filing unsearchable.
+- Company, year and Item are embedded with each chunk, because filings repeat near-identical passages every year.
 
 ## Embedding Model Choice
 - Model: `sentence-transformers/all-MiniLM-L6-v2` with normalized, float32 embeddings.
@@ -31,7 +29,6 @@
 
 ## Notable Challenges/Decisions
 - Table fidelity in HTML: convert tables to minimal Markdown text to preserve headers and numeric alignment for retrieval.
-- Balancing chunk size vs. recall: larger 12k character chunks favored to capture financial statements without fragmentation; mitigated with token-based sub-splitting where possible.
 - Robust JSON from LLMs: implemented multi-step sanitization to withstand fenced code, hex escapes, and trailing commas.
 - Offline resiliency: all agents have deterministic fallbacks so demos run even without `GOOGLE_API_KEY`.
 

@@ -1,0 +1,23 @@
+# Render Blueprint: downloads the filings and builds the index during the build.
+services:
+  - type: web
+    name: finagent-rag
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-web.txt && python scrape_filings.py && python scripts/build_index.py
+    startCommand: uvicorn web.app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false
+      # SEC asks for a contact, for example: FinAgent-RAG/1.0 (you@example.com)
+      - key: SEC_USER_AGENT
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: MAX_VERIFY_ROUNDS
+        value: "2"
+      - key: EMBED_THREADS
+        value: "1"
+      - key: FASTEMBED_CACHE_PATH
+        value: .model_cache

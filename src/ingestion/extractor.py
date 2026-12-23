@@ -1,7 +1,7 @@
 import os
 import re
 import logging
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Iterator
 
 import pdfplumber
 from bs4 import BeautifulSoup
@@ -49,7 +49,8 @@ def extract_text_from_html(path: str) -> str:
     soup = BeautifulSoup(content, "lxml")
 
     # Remove non-content tags early
-    for tag in soup(["script", "style", "noscript"]):
+    # (ix:header holds hidden inline-XBRL data, not text of the filing)
+    for tag in soup(["script", "style", "noscript", "ix:header"]):
         tag.extract()
 
     # Convert <br> tags to newlines to preserve line breaks
@@ -100,6 +101,10 @@ def extract_text_from_html(path: str) -> str:
                 continue
             if row_header or tds:
                 rows.append(row_header + tds)
+
+        # SEC tables use many empty spacer cells; dropping them keeps rows short
+        rows = [[c for c in r if c] for r in rows]
+        rows = [r for r in rows if r]
 
         # Determine column count
         col_count = 0
@@ -191,6 +196,43 @@ def chunk_text(text: str, chunk_chars: int = 12000, overlap: int = 1000) -> List
         start = max(end - overlap, 0)
     logger.debug("chunk_text: produced %s chunks (size=%s, overlap=%s)", len(chunks), chunk_chars, overlap)
     return chunks
+
+
+def chunk_filing(text: str, chunk_chars: int = 900, overlap_lines: int = 2) -> Iterator[Tuple[str, str]]:
+    """Yield (chunk, SEC item) pairs small enough for the embedding model to read in full.
+
+    MiniLM ignores everything after 256 tokens, so long chunks would leave most of a
+    filing unsearchable. Chunks break at line ends and never cross an Item heading.
+    """
+    heading = re.compile(r"^\s*Item\s+(\d+[A-C]?)\b", re.IGNORECASE)
+    item = ""
+    buf: List[str] = []
+
+    for line in text.splitlines():
+        m = heading.match(line)
+        if m and len(line) < 200:
+            if buf:
+                yield "\n".join(buf), item
+            buf, item = [], m.group(1).upper()
+        for part in _split_long_line(line, chunk_chars):
+            if buf and sum(len(x) + 1 for x in buf) + len(part) > chunk_chars:
+                yield "\n".join(buf), item
+                tail = buf[-overlap_lines:]
+                buf = tail if sum(len(x) + 1 for x in tail) + len(part) <= chunk_chars else []
+            buf.append(part)
+    if buf:
+        yield "\n".join(buf), item
+
+
+def _split_long_line(line: str, limit: int) -> List[str]:
+    """Split a paragraph into pieces of at most `limit` characters, at sentence ends if possible."""
+    parts: List[str] = []
+    while len(line) > limit:
+        cut = line.rfind(". ", limit // 2, limit)
+        cut = cut + 1 if cut != -1 else (line.rfind(" ", 1, limit) if " " in line[1:limit] else limit)
+        parts.append(line[:cut].strip())
+        line = line[cut:].strip()
+    return parts + [line] if line else parts
 
 
 def chunk_text_langchain(text: str, chunk_tokens: int = 3000, overlap_tokens: int = 300) -> List[str]:

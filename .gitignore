@@ -220,3 +220,7 @@ transformers_cache/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# FastEmbed model files
+.model_cache/
+filings/sources.json

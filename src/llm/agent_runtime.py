@@ -24,8 +24,6 @@ def llm_json_call(system_prompt: str, user_prompt: str, model_name: Optional[str
     if client is None:
         return {}
 
-    model = client.GenerativeModel(model_name or "gemini-1.5-flash")
-
     prompt = f"""
 {system_prompt}
 
@@ -35,13 +33,12 @@ Return only strict JSON.
 """.strip()
 
     try:
-        resp = model.generate_content(prompt)
+        from src.llm.gemini_client import generate_json_text
+
+        text = generate_json_text(client, prompt, model_name)
     except Exception as e:
         logger.warning("LLM JSON call failed: %s", e)
         return {}
-    text = getattr(resp, "text", None) or (
-        resp.candidates[0].content.parts[0].text if getattr(resp, "candidates", None) else ""
-    )
 
     try:
         data = json.loads(text)

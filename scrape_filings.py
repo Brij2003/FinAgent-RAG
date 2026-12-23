@@ -2,7 +2,7 @@ import os
 import time
 import json
 import argparse
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Iterator, List, Optional
 
 import requests
 from dotenv import load_dotenv
@@ -67,9 +67,27 @@ def get_company_submissions(cik_padded: str) -> Dict[str, Any]:
     return resp.json()
 
 
-def find_10k_for_year(submissions: Dict[str, Any], year: str) -> Optional[Dict[str, str]]:
+def iter_filing_pages(submissions: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+    """Yield the recent filings, then the older pages SEC keeps in separate files."""
     filings = submissions.get("filings", {})
-    recent = filings.get("recent", {})
+    yield filings.get("recent", {})
+    for page in filings.get("files", []):
+        headers = {"User-Agent": get_user_agent(), "Accept": "application/json"}
+        time.sleep(0.2)
+        resp = requests.get(f"https://data.sec.gov/submissions/{page['name']}", headers=headers, timeout=30)
+        resp.raise_for_status()
+        yield resp.json()
+
+
+def find_10k_for_year(submissions: Dict[str, Any], year: str) -> Optional[Dict[str, str]]:
+    for page in iter_filing_pages(submissions):
+        found = _find_10k_in_page(page, year)
+        if found:
+            return found
+    return None
+
+
+def _find_10k_in_page(recent: Dict[str, Any], year: str) -> Optional[Dict[str, str]]:
     forms: List[str] = recent.get("form", [])
     filing_dates: List[str] = recent.get("filingDate", [])
     accession_numbers: List[str] = recent.get("accessionNumber", [])
@@ -116,6 +134,7 @@ def main() -> None:
 
     ensure_dirs()
     mapping = fetch_ticker_mapping()
+    sources: Dict[str, str] = {}
 
     for ticker in args.tickers:
         t = ticker.upper()
@@ -148,10 +167,23 @@ def main() -> None:
                         out = std_path
                     except Exception:
                         pass
+                sources[os.path.basename(out)] = SEC_ARCHIVES_DOC_URL_TMPL.format(
+                    cik_nolead=str(int(cik_padded)),
+                    acc_nodash=info["accession"].replace("-", ""),
+                    primary=info["primary"],
+                )
                 print(f"Saved {t} {year} 10-K to {out}")
             except Exception as e:
                 print(f"Failed to download {t} {year} 10-K: {e}")
             time.sleep(args.sleep)
+
+    with open(os.path.join(FILINGS_DIR, "sources.json"), "w", encoding="utf-8") as f:
+        json.dump(sources, f, indent=2)
+
+    wanted = len(args.tickers) * len(args.years)
+    print(f"Downloaded {len(sources)} of {wanted} filings")
+    if len(sources) < wanted:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

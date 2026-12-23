@@ -13,15 +13,14 @@ from src.utils.paths import (
     EMBEDDINGS_FILE,
     DOCS_FILE,
     METAS_FILE,
+    SOURCES_FILE,
 )
 from src.ingestion.extractor import (
     list_filing_paths,
     parse_company_year_from_filename,
     extract_text_auto,
     save_text_for_filing,
-    chunk_text,
-    chunk_file_with_langchain,
-    extract_item_sections_from_text,
+    chunk_filing,
 )
 
 
@@ -43,6 +42,11 @@ def build_index() -> None:
     documents: List[str] = []
     metadatas: List[Dict[str, Any]] = []
 
+    source_urls: Dict[str, str] = {}
+    if os.path.exists(SOURCES_FILE):
+        with open(SOURCES_FILE, "r", encoding="utf-8") as f:
+            source_urls = json.load(f)
+
     logger.info("Starting extraction and chunking for %s filing(s)", len(filing_paths))
     for fpath in tqdm(filing_paths, desc="Extracting and chunking"):
         ticker, year = parse_company_year_from_filename(fpath)
@@ -53,40 +57,16 @@ def build_index() -> None:
             continue
         _ = save_text_for_filing(fpath, text)
 
-        # 1) Priority: explicitly capture key sections (Item 1A, 7, 8)
-        key_sections = extract_item_sections_from_text(text, ["1A", "7", "8"])
-        for sec in key_sections:
-            sec_chunks = chunk_text(sec["text"], chunk_chars=12000, overlap=1000)
-            for idx, chunk in enumerate(sec_chunks):
-                documents.append(chunk)
-                metadatas.append({
-                    "ticker": ticker,
-                    "year": year,
-                    "chunk_index": idx,
-                    "source_path": fpath,
-                    "section_item": sec.get("item"),
-                    "section_title": sec.get("title"),
-                    "section_start": sec.get("start"),
-                    "section_end": sec.get("end"),
-                    "is_priority_section": True,
-                })
-
-        # 2) General coverage for the whole file (HTML/PDF-aware chunking)
-        chunks = chunk_file_with_langchain(fpath)
-        base_offset = 0
-        if metadatas:
-            # Maintain increasing chunk_index values per file scope
-            last_for_file = [m for m in metadatas if m.get("source_path") == fpath]
-            base_offset = max([m.get("chunk_index", -1) for m in last_for_file] or [-1]) + 1
-
-        for i, chunk in enumerate(chunks):
+        source_url = source_urls.get(os.path.basename(fpath), "")
+        for idx, (chunk, item) in enumerate(chunk_filing(text)):
             documents.append(chunk)
             metadatas.append({
                 "ticker": ticker,
                 "year": year,
-                "chunk_index": base_offset + i,
+                "chunk_index": idx,
                 "source_path": fpath,
-                "is_priority_section": False,
+                "source_url": source_url,
+                "section_item": item,
             })
 
     if not documents:
@@ -94,7 +74,12 @@ def build_index() -> None:
         return
 
     logger.info("Embedding %s chunks...", len(documents))
-    embeddings = encode_texts(documents)
+    # Company, year and section are embedded with the text so that a query such as
+    # "NVDA revenue 2024" can tell near-identical passages of different years apart.
+    embeddings = encode_texts([
+        f"{m['ticker']} 10-K {m['year']} Item {m['section_item'] or '-'}\n{d}"
+        for d, m in zip(documents, metadatas)
+    ])
 
     np.save(EMBEDDINGS_FILE, embeddings)
     with open(DOCS_FILE, "w", encoding="utf-8") as f:
@@ -125,15 +110,20 @@ def load_index() -> Tuple[Optional[np.ndarray], List[str], List[Dict[str, Any]]]
     return _cache["emb"], _cache["docs"], _cache["metas"]
 
 
-def query_index(query_text: str, top_k: int = 6) -> Dict[str, Any]:
+def query_index(query_text: str, top_k: int = 6, ticker: Optional[str] = None) -> Dict[str, Any]:
     emb, docs, metas = load_index()
     if emb is None or emb.size == 0:
         return {"documents": [], "metadatas": [], "distances": []}
 
-    # Use standard encoder for retrieval
-    from src.index.embedder import encode_texts
     q_emb = encode_texts([query_text])[0]
     sims = emb @ q_emb
+    if ticker:
+        # Filter before ranking, so a ticker search always gets its full top_k
+        keep = np.array([m.get("ticker") == ticker for m in metas])
+        if not keep.any():
+            return {"documents": [], "metadatas": [], "distances": []}
+        sims = np.where(keep, sims, -np.inf)
+        top_k = min(top_k, int(keep.sum()))
     if top_k >= len(sims):
         top_idx = np.argsort(-sims)
     else:

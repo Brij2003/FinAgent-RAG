@@ -1,0 +1,36 @@
+:root{--bg:#f7f8f6;--panel:#fff;--ink:#17231d;--muted:#56635c;--line:#d5dcd7;--accent:#0b6b46;--on-accent:#fff;--mark:#dcefe4;--bad:#a32c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#101613;--panel:#18201c;--ink:#e6ece8;--muted:#9daba3;--line:#2f3a34;--accent:#6fd0a3;--on-accent:#0c1a13;--mark:#1f3a2d;--bad:#ff9d8c}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+header,main,footer{max-width:780px;margin:auto;padding:16px 20px}
+header{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:1.1rem;margin:0}
+h2{font-size:1.6rem;line-height:1.25;margin:16px 0 4px;text-wrap:balance}
+h3{font-size:1rem;margin:28px 0 8px}
+a{color:var(--accent)}
+#coverage{color:var(--muted);margin:0 0 20px}
+form{display:grid;grid-template-columns:1fr auto;gap:8px 10px}
+label{grid-column:1/-1;font-weight:600}
+textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;resize:vertical;min-width:0}
+button{font:inherit;cursor:pointer;border-radius:8px}
+#go{background:var(--accent);color:var(--on-accent);border:0;padding:0 24px;font-weight:600}
+#go:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.examples{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 28px}
+.examples button{background:none;border:1px solid var(--line);color:var(--muted);padding:6px 12px;font-size:.9rem;text-align:left}
+.examples button:hover{border-color:var(--accent);color:var(--ink)}
+#run{border-top:1px solid var(--line);padding-top:8px}
+#asked{font-size:1.25rem;overflow-wrap:anywhere}
+#steps{list-style:none;padding:0;margin:12px 0;color:var(--muted);font-size:.92rem}
+#steps b{display:inline-block;min-width:7.5em;color:var(--ink);font-weight:600}
+#steps.busy li:last-child::after{content:" …"}
+#error{color:var(--bad)}
+#answer{font-size:1.08rem;white-space:pre-wrap;overflow-wrap:anywhere;margin:20px 0}
+.cite{background:var(--mark);border-radius:4px;padding:0 5px;margin-right:3px;font-size:.82em;text-decoration:none}
+details{border-top:1px solid var(--line);padding:10px 0}
+summary{cursor:pointer}
+#sources details:last-child{border-bottom:1px solid var(--line)}
+.excerpt{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.88rem;color:var(--muted);max-height:320px;overflow:auto}
+footer{color:var(--muted);font-size:.88rem;padding-bottom:40px}
+@media (max-width:520px){form{grid-template-columns:1fr}#go{padding:12px}}

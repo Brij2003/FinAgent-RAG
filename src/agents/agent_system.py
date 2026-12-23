@@ -9,9 +9,10 @@ Architecture:
 """
 
 import json
+import os
 import re
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.llm.agent_runtime import llm_json_call
 from src.index.vector_index import query_index, load_global_context, list_known_tickers
@@ -19,6 +20,37 @@ from src.llm.gemini_client import generate_answer
 
 
 logger = logging.getLogger(__name__)
+
+MAX_CONTEXTS = 16  # excerpts passed to the answer step
+MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "3"))
+
+ProgressFn = Callable[[str, str], None]
+
+
+def select_contexts(items: List[Dict[str, Any]], limit: int = MAX_CONTEXTS) -> List[Dict[str, Any]]:
+    """Drop repeated chunks, then take the best chunk of each sub-query in turn.
+
+    Ranking by distance alone can fill the list with one company and starve the others.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for item in sorted(items, key=lambda x: x.get("distance", 1.0)):
+        groups.setdefault(f"{item.get('sub_query')}|{item.get('target_ticker')}", []).append(item)
+
+    picked: List[Dict[str, Any]] = []
+    seen = set()
+    while len(picked) < limit and any(groups.values()):
+        for group in groups.values():
+            while group:
+                item = group.pop(0)
+                meta = item.get("metadata", {})
+                key = (meta.get("source_path"), meta.get("chunk_index"))
+                if key not in seen:
+                    seen.add(key)
+                    picked.append(item)
+                    break
+            if len(picked) >= limit:
+                break
+    return picked
 
 
 class RetrieverAgent:
@@ -110,7 +142,7 @@ Generate targeted search queries to answer this question.
         retrieved_items = self._retrieve_sequential(sub_queries, per_query_k=max(top_k, 5))
         
         # Assign stable IDs and take top_k
-        flat_items = retrieved_items.get("items", [])
+        flat_items = select_contexts(retrieved_items.get("items", []))
         for idx, item in enumerate(flat_items):
             item["id"] = f"ctx_{idx}"
         
@@ -180,13 +212,9 @@ Generate targeted search queries to answer this question.
                 query_text = sq_dict["query"]
                 target_ticker = sq_dict.get("ticker")
                 
-                res = query_index(query_text, top_k=per_query_k)
+                res = query_index(query_text, top_k=per_query_k, ticker=target_ticker)
                 bundled: List[Dict[str, Any]] = []
                 for doc, meta, dist in zip(res.get("documents", []), res.get("metadatas", []), res.get("distances", [])):
-                    # Filter by ticker if specified for this sub-query
-                    if target_ticker is not None and meta.get("ticker") != target_ticker:
-                        continue
-                    
                     bundled.append({
                         "document": doc,
                         "metadata": meta,
@@ -272,7 +300,7 @@ Provide a detailed comparison analysis.
                 organized[ticker][year] = []
             
             organized[ticker][year].append({
-                "excerpt": ctx.get("document", "")[:500],
+                "excerpt": ctx.get("document", ""),
                 "chunk_index": meta.get("chunk_index")
             })
         
@@ -294,13 +322,13 @@ class ReasonerAgent:
         
         # Prepare context summary for reasoning
         context_info = []
-        for i, ctx in enumerate(contexts[:10]):  # Limit to top 10 for reasoning
+        for i, ctx in enumerate(contexts):
             meta = ctx.get("metadata", {})
             context_info.append({
                 "index": i + 1,
                 "company": meta.get("ticker"),
                 "year": meta.get("year"),
-                "excerpt": ctx.get("document", "")[:400]
+                "excerpt": ctx.get("document", "")
             })
         
         user = f"""
@@ -348,7 +376,7 @@ Provide deep reasoning and analysis with insights and implications.
 class VerifierAgent:
     """Agent that verifies sufficiency of contexts and proposes improved sub-queries if needed."""
     
-    def verify(self, query: str, contexts: List[Dict[str, Any]], max_contexts: int = 8) -> Dict[str, Any]:
+    def verify(self, query: str, contexts: List[Dict[str, Any]], max_contexts: int = MAX_CONTEXTS) -> Dict[str, Any]:
         """Return {sufficient: bool, reason: str, improved_sub_queries: [{query, ticker|null}]}"""
         # Prepare compact summary of current contexts
         compact = []
@@ -357,7 +385,7 @@ class VerifierAgent:
             compact.append({
                 "company": meta.get("ticker"),
                 "year": meta.get("year"),
-                "excerpt": (ctx.get("document") or "")[:450]
+                "excerpt": ctx.get("document") or ""
             })
         
         system = (
@@ -419,7 +447,8 @@ class VerifierAgent:
 class OrchestratorAgent:
     """Master orchestrator that determines which agents to call based on the query."""
     
-    def __init__(self):
+    def __init__(self, on_progress: Optional[ProgressFn] = None):
+        self.progress: ProgressFn = on_progress or (lambda agent, message: None)
         self.retriever = RetrieverAgent()
         self.comparer = CompareAgent()
         self.reasoner = ReasonerAgent()
@@ -434,6 +463,7 @@ class OrchestratorAgent:
         
         logger.info("Orchestrator: received query | top_k=%s", top_k)
         # Determine query intent and required agents
+        self.progress("Orchestrator", "Working out what the question needs")
         intent = self._analyze_query_intent(query)
         logger.debug("Orchestrator: intent=%s", intent)
         
@@ -441,13 +471,14 @@ class OrchestratorAgent:
         retrieval_result = self.retriever.retrieve(query, top_k)
         contexts = retrieval_result["items"]
         sub_queries = retrieval_result["sub_queries"]
+        self.progress("Retriever", f"Ran {len(sub_queries)} searches, kept {len(contexts)} excerpts")
 
-        # Verification & reformulation loop (up to 3 attempts)
+        # Verification & reformulation loop (up to MAX_VERIFY_ROUNDS attempts)
         verifier = VerifierAgent()
         verification_history: List[Dict[str, Any]] = []
         attempts = 0
         seen_queries = set([f"{sq.get('query')}|{sq.get('ticker')}" for sq in sub_queries])
-        while attempts < 3:
+        while attempts < MAX_VERIFY_ROUNDS:
             attempts += 1
             verdict = verifier.verify(query, contexts)
             verification_history.append({
@@ -456,6 +487,7 @@ class OrchestratorAgent:
                 "reason": verdict.get("reason", ""),
                 "proposed": verdict.get("improved_sub_queries", [])
             })
+            self.progress("Verifier", "Evidence is enough" if verdict.get("sufficient") else "Evidence is thin, looking for more")
             if verdict.get("sufficient", False):
                 logger.info("Orchestrator: contexts sufficient after attempt %s", attempts)
                 break
@@ -475,7 +507,9 @@ class OrchestratorAgent:
             # Re-run retrieval with improved sub-queries
             logger.info("Orchestrator: re-running retrieval with %s improved sub-queries", len(deduped))
             retrieval_result = self.retriever.retrieve(query, top_k, sub_queries_override=deduped)
-            contexts = retrieval_result["items"]
+            # Keep the best of both rounds instead of discarding the first one
+            contexts = select_contexts(contexts + retrieval_result["items"])
+            self.progress("Retriever", f"Ran {len(deduped)} more searches, kept {len(contexts)} excerpts")
             # Merge sub-queries to keep full trace (original + improved)
             sub_queries = sub_queries + deduped
         
@@ -494,11 +528,13 @@ class OrchestratorAgent:
         # Apply additional agents based on intent
         if intent.get("requires_comparison", False):
             logger.info("Orchestrator: running CompareAgent")
+            self.progress("Comparer", "Comparing companies and years")
             comparison_result = self.comparer.compare(query, contexts)
             result["comparison_analysis"] = comparison_result
         
         if intent.get("requires_reasoning", False):
             logger.info("Orchestrator: running ReasonerAgent")
+            self.progress("Reasoner", "Looking for trends and causes")
             reasoning_result = self.reasoner.reason(query, contexts, intent.get("reasoning_type", "general"))
             result["reasoning_analysis"] = reasoning_result
         
@@ -509,13 +545,20 @@ class OrchestratorAgent:
             retrieval_items.append({
                 "company": meta.get("ticker"),
                 "year": meta.get("year"),
-                "excerpt": ctx.get("document", "")[:800],
+                "excerpt": ctx.get("document", ""),
                 "source": meta.get("source_path"),
+                "source_url": meta.get("source_url"),
+                "section": meta.get("section_item"),
                 "chunk_index": meta.get("chunk_index"),
             })
         
         plan_payload = {"type": "multi", "sub_queries": sub_queries}
+        # Earlier builds computed these analyses but never passed them to the answer step
+        notes = {k: result[k] for k in ("comparison_analysis", "reasoning_analysis") if result.get(k)}
+        if notes:
+            plan_payload["unverified_agent_notes"] = notes
         logger.info("Orchestrator: generating final answer")
+        self.progress("Writer", "Writing the answer from the excerpts")
         final_answer = generate_answer(query, retrieval_items, plan_payload)
         
         # Merge results
@@ -541,7 +584,7 @@ class OrchestratorAgent:
         
         try:
             result = llm_json_call(system, user)
-            if isinstance(result, dict):
+            if isinstance(result, dict) and result:
                 return result
         except Exception as e:
             logger.warning("Orchestrator: intent analysis LLM failed: %s", e)
@@ -570,12 +613,13 @@ class OrchestratorAgent:
 
 
 # Main entry point for the agent system
-def run_agent_query(query: str, top_k: int = 10) -> Dict[str, Any]:
+def run_agent_query(query: str, top_k: int = 10, on_progress: Optional[ProgressFn] = None) -> Dict[str, Any]:
     """Main entry point for running queries through the agent system.
     
     Args:
         query: The user query
         top_k: Number of top results to return
+        on_progress: Called with (agent, message) as each step starts or finishes
     """
-    orchestrator = OrchestratorAgent()
+    orchestrator = OrchestratorAgent(on_progress)
     return orchestrator.orchestrate(query, top_k)

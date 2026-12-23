@@ -22,6 +22,27 @@ This system implements a **multi-agent architecture** with specialized agents:
 - **🎯 Vector-Based Retrieval**: Sentence-transformers embeddings with NumPy-based similarity search
 - **📋 Structured JSON Output**: Consistent, machine-readable responses with comprehensive source attribution
 
+## 🌐 Web App
+
+A chat page that shows each agent's step live, then an answer whose citations open the exact 10-K excerpt.
+
+```bash
+pip install -r requirements-web.txt     # light runtime, no PyTorch
+cp env.example .env                     # set GOOGLE_API_KEY and SEC_USER_AGENT
+python scrape_filings.py                # download the nine 10-Ks from SEC EDGAR
+python scripts/build_index.py
+uvicorn web.app:app --reload            # http://127.0.0.1:8000
+```
+
+**Deploy to Render:** New > Blueprint, pick this repository and branch. `render.yaml` sets everything up and asks for
+`GOOGLE_API_KEY` and `SEC_USER_AGENT`. The free plan sleeps when idle, so the first visit can be slow.
+
+**Limits:** 10 questions an hour per visitor and 100 a day in total (`PER_IP_HOURLY`, `DAILY_LIMIT`), kept in memory.
+
+**Tests:** `pip install -r requirements-dev.txt && python -m pytest tests` (offline apart from the model download, fake Gemini).
+
+The web app, tests and retrieval fixes were built with AI assistance (Claude).
+
 ## 🚀 Quick Start
 
 ### 1. Environment Setup
@@ -206,13 +227,13 @@ project-18-08/
 ## 🔬 Technical Details
 
 ### Vector Retrieval System
-- **Embeddings**: `sentence-transformers` with optimized models
+- **Embeddings**: all-MiniLM-L6-v2 through FastEmbed (ONNX), or sentence-transformers
 - **Storage**: NumPy-based similarity search with metadata indexing  
-- **Chunking**: LangChain text splitters with context preservation
+- **Chunking**: about 900 characters, broken at line ends and SEC Item headings
 - **Retrieval**: Cosine similarity with configurable top-k results
 
 ### LLM Integration
-- **Primary Model**: Google Gemini 1.5 Flash for speed and accuracy
+- **Primary Model**: Google Gemini, set with `GEMINI_MODEL` (default `gemini-3.8-flash`)
 - **Fallback Handling**: Graceful degradation when API unavailable
 - **JSON Parsing**: Robust extraction with multiple parsing strategies
 - **Context Management**: Intelligent context window optimization
